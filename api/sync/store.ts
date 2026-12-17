@@ -513,6 +513,23 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       if (storeData && Array.isArray(storeData.instances)) {
         const incomingTs = storeData.timestamp || storeData.last_updated || 0;
+        const incomingCount = storeData.instances.length;
+
+        // CRITICAL SERVER-SIDE ANTI-WIPE GUARD:
+        // If an incoming snapshot is tiny (<= 35 cards, e.g. 28 default seed cards from a wiped mobile browser),
+        // check the existing Gist metadata first and block overwriting an established 100+ card collection!
+        if (incomingCount <= 35 && !bodyData?.allowShrink) {
+          const existingMeta = await getGistQuickMeta(gistId, req);
+          if (existingMeta && existingMeta.count >= 100) {
+            console.warn(`[store] BLOCKED mass-wipe overwrite: incoming ${incomingCount} cards vs existing ${existingMeta.count} cards in Gist ${gistId}`);
+            return res.status(409).json({
+              success: false,
+              error: `Blocked accidental overwrite of ${existingMeta.count}-card cloud collection with ${incomingCount}-card dataset.`,
+              existingCount: existingMeta.count,
+              gistId
+            });
+          }
+        }
 
         const result = await saveGistStore(storeData, gistId, req);
         if (!result.success) {

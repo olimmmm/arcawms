@@ -643,19 +643,21 @@ class ArcaDatabase {
             localStorage.removeItem('arcawms_snapshots_v1');
           } catch {}
         } else {
-          // CASE C: Brand new user with no data anywhere — load seed data
+          // CASE C: Brand new user or cleared browser storage — load seed data with timestamp 0
+          // CRITICAL: Never set lastUpdated = Date.now() for seed data, otherwise a freshly wiped
+          // browser looks "newer" than the user's real cloud backup and refuses to pull from Gist!
           SEED_CARDS.forEach(c => this.cards.set(c.oracle_id, c));
           SEED_INSTANCES.forEach(inst => this.instances.set(inst.instance_id, inst));
           SEED_CUSTOM_LISTS.forEach(l => this.customLists.set(l.id, { ...l, items: [...l.items] }));
           this.history = [...INITIAL_HISTORY];
-          this.lastUpdated = Date.now();
+          this.lastUpdated = 0;
 
           await Promise.all([
             idbSet(STORAGE_KEY_INSTANCES, Array.from(this.instances.values())),
             idbSet(STORAGE_KEY_CARDS, Array.from(this.cards.values())),
             idbSet(STORAGE_KEY_CUSTOM_LISTS, Array.from(this.customLists.values())),
             idbSet(STORAGE_KEY_HISTORY, this.history),
-            idbSet(STORAGE_KEY_LAST_UPDATED, this.lastUpdated)
+            idbSet(STORAGE_KEY_LAST_UPDATED, 0)
           ]);
         }
       }
@@ -673,6 +675,19 @@ class ArcaDatabase {
 
   public getLastUpdated(): number {
     return this.lastUpdated;
+  }
+
+  public isDefaultSeedState(): boolean {
+    if (this.instances.size === 0) return true;
+    if (this.lastUpdated === 0) return true;
+    if (this.instances.size <= SEED_INSTANCES.length) {
+      const seedIds = new Set(SEED_INSTANCES.map(i => i.instance_id));
+      for (const id of this.instances.keys()) {
+        if (!seedIds.has(id)) return false;
+      }
+      return true;
+    }
+    return false;
   }
 
   public hasLocalStoredInstances(): boolean {
@@ -2163,8 +2178,16 @@ class ArcaDatabase {
       }
     }
 
-    this.touchUpdated();
-    this.notify();
+    // Only bump lastUpdated & notify subscribers when synced settings (theme / unitCount) actually changed.
+    // Saving local-only auth credentials (githubToken / gistId) must NEVER trigger a cloud push!
+    const hasSyncedSettingChange =
+      (settings.theme !== undefined && settings.theme !== current.theme) ||
+      (settings.unitCount !== undefined && settings.unitCount !== current.unitCount);
+
+    if (hasSyncedSettingChange) {
+      this.touchUpdated();
+      this.notify();
+    }
   }
 
   public getUnitCount(): number {

@@ -76,6 +76,7 @@ class SyncClient {
   private isUserImporting = false;
   private isPushing = false;
   private hasPendingPush = false;
+  private hasDirtyLocalChanges = false;
   private isCheckingServer = false;
   private reconnectTimer: any = null;
   private pushDebounceTimer: any = null;
@@ -160,6 +161,7 @@ class SyncClient {
         // Step 2: Now that hydration and initial server check are done, listen for legitimate user mutations
         db.subscribe(() => {
           if (!this.isProcessingRemoteUpdate && !this.isUserImporting) {
+            this.hasDirtyLocalChanges = true;
             this.setUploadState('syncing');
             this.schedulePush(100);
           }
@@ -236,20 +238,34 @@ class SyncClient {
         const remoteTs = parseTimestamp(meta?.timestamp);
         const localCount = db.getAllInstances().length;
         const remoteCount = meta?.count || 0;
+        const isLocalSeed = db.isDefaultSeedState();
 
         // Guard: Cold server container vs established local.
         // ONLY trigger on initial startup if server is completely uninitialized (remoteTs === 0).
-        if (localCount >= 50 && remoteCount <= 28 && remoteTs === 0) {
+        if (!isLocalSeed && localCount >= 50 && remoteCount <= 28 && remoteTs === 0) {
+          this.hasDirtyLocalChanges = true;
           this.schedulePush(200);
           return;
         }
 
-        // Only download if server is actually newer!
-        if (remoteTs > localTs) {
+        // Guard: Never pull a tiny/seed remote dataset over an established local collection (100+ cards)
+        if (localCount >= 100 && remoteCount <= 35) {
+          console.warn(`[SyncClient] Ignoring tiny/seed remote store (${remoteCount} cards) to protect local collection (${localCount} cards).`);
+          return;
+        }
+
+        // Download if server is newer, OR if local is default seed data / wiped cache, OR remote is dramatically larger
+        const shouldPullFromCloud =
+          (remoteTs > localTs) ||
+          (isLocalSeed && remoteCount > 0 && remoteTs > 0) ||
+          (remoteCount >= 100 && localCount < remoteCount * 0.5);
+
+        if (shouldPullFromCloud) {
           let deltaSyncSucceeded = false;
 
-          // FAST-PATH: Try Delta Sync first if local has established state
-          if (localTs > 0 && localCount > 0) {
+          // FAST-PATH: Try Delta Sync first ONLY if local has established non-seed state
+          const canUseDelta = localTs > 0 && localCount > 0 && !isLocalSeed && !(remoteCount >= 100 && localCount < remoteCount * 0.5);
+          if (canUseDelta) {
             try {
               const deltaController = new AbortController();
               const deltaTimeout = setTimeout(() => deltaController.abort(), 8000);
@@ -504,16 +520,24 @@ class SyncClient {
 
     console.log(`[SyncClient] Handshake check — Local: ${localCount} cards (ts: ${localTs}) | Remote: ${remoteCount} cards (ts: ${remoteTs})`);
 
-    // Guard 1: Fresh local device with 0 cards -> adopt server collection
-    if (localCount === 0 && remoteCount > 0) {
-      console.log(`[SyncClient] Fresh local device (0 cards). Importing ${remoteCount} cards from server.`);
+    // Guard 1: Fresh/wiped local device (0 cards or default seed data) -> ALWAYS adopt server collection
+    if ((localCount === 0 || db.isDefaultSeedState()) && remoteCount > 0) {
+      console.log(`[SyncClient] Fresh/seed local device (${localCount} cards). Importing ${remoteCount} cards from server.`);
       this.applyRemoteStore(remoteStore, remoteTs);
       return;
     }
 
     // Guard 2: Protection against blank / default seed container wiping an established user collection
-    // If local has an established collection (50+ cards) and remote is empty or default seed data (<= 28 cards),
-    // never wipe local. Instead, seed the server container with the legitimate collection.
+    // NEVER allow a tiny/seed remote snapshot (<= 35 cards) to wipe an established local collection (100+ cards),
+    // even if remoteTs is newer (e.g., another device had its cache cleared and accidentally pushed seed data)!
+    if (localCount >= 100 && remoteCount <= 35) {
+      console.warn(`[SyncClient] Blocked remote wipe attempt (${remoteCount} remote cards vs ${localCount} local cards). Protecting local collection.`);
+      if (remoteTs === 0) {
+        this.pushCurrentState(false);
+      }
+      return;
+    }
+
     if (localCount >= 50 && remoteCount <= 28 && remoteTs === 0) {
       console.warn(`[SyncClient] Remote store is an unseeded/cold container (${remoteCount} cards). Protecting local collection (${localCount} cards) and seeding server.`);
       this.pushCurrentState(false);
@@ -597,15 +621,28 @@ class SyncClient {
   }
 
   public flushImmediate() {
+    const hadScheduledPush = Boolean(this.pushDebounceTimer);
     if (this.pushDebounceTimer) {
       clearTimeout(this.pushDebounceTimer);
       this.pushDebounceTimer = null;
+    }
+    // CRITICAL: Never push on tab switch / pagehide / unload unless there are actual unsaved local mutations!
+    if (!hadScheduledPush && !this.hasDirtyLocalChanges && !db.hasPendingDeltas()) {
+      return;
     }
     this.pushCurrentState(true);
   }
 
   private async pushCurrentState(broadcastMutation = true, forceSnapshot = false): Promise<{ success: boolean; count: number; error?: string }> {
     if (this.isUserImporting) return { success: false, count: 0, error: 'Import in progress' };
+
+    // CRITICAL SAFETY GUARD: Never allow default seed data from a wiped browser to overwrite cloud Gist!
+    if (!forceSnapshot && db.isDefaultSeedState()) {
+      console.warn('[SyncClient] Refusing to push default seed data to cloud.');
+      this.hasDirtyLocalChanges = false;
+      this.setUploadState('idle');
+      return { success: false, count: db.getAllInstances().length, error: 'Refused to push default seed data' };
+    }
 
     // Single-flight queue: if a push is already active, flag that a newer state
     // needs to be sent as soon as it completes, and return immediately.
@@ -616,6 +653,7 @@ class SyncClient {
 
     this.isPushing = true;
     this.hasPendingPush = false;
+    this.hasDirtyLocalChanges = false;
     this.setUploadState('syncing');
 
     // Watchdog timer: safety net so UI is NEVER permanently stuck in 'syncing'
@@ -883,6 +921,51 @@ class SyncClient {
     }
     this.checkServerStoreHttp();
     this.connect();
+  }
+
+  /**
+   * Unconditionally downloads the latest full store from the cloud Gist and replaces local state.
+   * Used after restoring a previous Gist revision via Cloud Backup History.
+   */
+  public async pullFromCloudNow(): Promise<{ success: boolean; count: number; error?: string }> {
+    try {
+      await db.whenHydrated();
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 30000);
+
+      const res = await fetch(`/api/sync/store?_t=${Date.now()}`, {
+        headers: getSyncHeaders(),
+        cache: 'no-store',
+        signal: controller.signal
+      });
+      clearTimeout(timeoutId);
+
+      if (!res.ok) {
+        return { success: false, count: 0, error: `Server HTTP ${res.status}` };
+      }
+
+      const data = await res.json();
+      let remoteStore = data?.store;
+      if (!remoteStore) {
+        return { success: false, count: 0, error: 'No cloud store data returned' };
+      }
+
+      if (remoteStore.compressed && remoteStore.data) {
+        const decompText = await decompressGzip(remoteStore.data);
+        remoteStore = JSON.parse(decompText);
+      }
+
+      if (!Array.isArray(remoteStore.instances)) {
+        return { success: false, count: 0, error: 'Cloud store contained no valid instances array' };
+      }
+
+      const remoteTs = parseTimestamp(remoteStore.timestamp || remoteStore.last_updated) || Date.now();
+      this.hasDirtyLocalChanges = false;
+      this.applyRemoteStore(remoteStore, remoteTs);
+      return { success: true, count: remoteStore.instances.length };
+    } catch (err: any) {
+      return { success: false, count: 0, error: err?.message || String(err) };
+    }
   }
 }
 

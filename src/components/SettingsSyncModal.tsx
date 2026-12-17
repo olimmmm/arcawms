@@ -80,6 +80,12 @@ export const SettingsSyncModal: React.FC<SettingsSyncModalProps> = ({
   const [showPassword, setShowPassword] = useState<boolean>(false);
   const [isSavingCloud, setIsSavingCloud] = useState<boolean>(false);
   const [cloudMessage, setCloudMessage] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
+  const [showCloudRevisions, setShowCloudRevisions] = useState<boolean>(false);
+  const [cloudRevisions, setCloudRevisions] = useState<Array<{ sha: string; committed_at: string; count: number | null; deltaCount: number; timestamp: number }>>([]);
+  const [isLoadingRevisions, setIsLoadingRevisions] = useState<boolean>(false);
+  const [restoringSha, setRestoringSha] = useState<string | null>(null);
+  const [revisionFeedback, setRevisionFeedback] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
+  const [revisionPage, setRevisionPage] = useState<number>(1);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const fetchCloudStatus = async () => {
@@ -153,7 +159,6 @@ export const SettingsSyncModal: React.FC<SettingsSyncModalProps> = ({
             text: `Connected! Using Gist ${data.gistId ? `${data.gistId.slice(0, 8)}...` : 'active'}` 
           });
           syncClient.forceReconnect();
-          syncClient.flushImmediate();
         } else {
           playSound('error');
           setCloudMessage({ 
@@ -183,6 +188,84 @@ export const SettingsSyncModal: React.FC<SettingsSyncModalProps> = ({
       setCloudStatus({ configured: false, gistId: null });
       setCloudMessage({ type: 'info', text: 'Cloud credentials cleared. Local memory active.' });
       setTimeout(() => setCloudMessage(null), 4000);
+    }
+  };
+
+  const handleLoadCloudRevisions = async (page = 1) => {
+    playSound('click');
+    setShowCloudRevisions(true);
+    setIsLoadingRevisions(true);
+    setRevisionFeedback(null);
+    setRevisionPage(page);
+    try {
+      const res = await fetch(`/api/sync/revisions?page=${page}&_t=${Date.now()}`, {
+        headers: getSyncHeaders(),
+        cache: 'no-store'
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && Array.isArray(data.revisions)) {
+        setCloudRevisions(data.revisions);
+        if (data.revisions.length === 0) {
+          setRevisionFeedback({ type: 'info', text: 'No older revisions found on this page.' });
+        }
+      } else {
+        setRevisionFeedback({ type: 'error', text: data.error || `Failed to load revisions (HTTP ${res.status})` });
+      }
+    } catch (err: any) {
+      setRevisionFeedback({ type: 'error', text: `Network error: ${err.message}` });
+    } finally {
+      setIsLoadingRevisions(false);
+    }
+  };
+
+  const handleRestoreCloudRevision = async (rev: { sha: string; committed_at: string; count: number | null }) => {
+    const label = `${rev.count !== null ? `${rev.count.toLocaleString()} cards` : 'revision'} from ${new Date(rev.committed_at).toLocaleString()}`;
+    if (!window.confirm(`Restore cloud backup (${label})? This will merge all cards, custom lists, and edits from that revision and sync to all your devices.`)) {
+      return;
+    }
+
+    playSound('click');
+    setRestoringSha(rev.sha);
+    setRevisionFeedback({ type: 'info', text: `Restoring ${label} from GitHub Gist history...` });
+
+    try {
+      const res = await fetch('/api/sync/revisions', {
+        method: 'POST',
+        headers: getSyncHeaders(),
+        body: JSON.stringify({ sha: rev.sha })
+      });
+      const data = await res.json().catch(() => ({}));
+
+      if (!res.ok || !data.success) {
+        playSound('error');
+        setRevisionFeedback({ type: 'error', text: data.error || `Restore failed (HTTP ${res.status})` });
+        return;
+      }
+
+      setRevisionFeedback({ type: 'info', text: `Cloud Gist restored (${data.count?.toLocaleString()} cards). Downloading to this device...` });
+      const pullRes = await syncClient.pullFromCloudNow();
+
+      if (pullRes.success) {
+        playSound('success');
+        setResolutionStats(calculateResolutionStats());
+        setUnitCount(db.getUnitCount());
+        setSnapshots(db.getSnapshots());
+        setRevisionFeedback({
+          type: 'success',
+          text: `Restored ${pullRes.count.toLocaleString()} cards successfully! Refresh your other devices to pull the restored collection.`
+        });
+      } else {
+        playSound('error');
+        setRevisionFeedback({
+          type: 'error',
+          text: `Cloud Gist was restored (${data.count?.toLocaleString()} cards), but local pull failed: ${pullRes.error}. Refresh the page to pull it down.`
+        });
+      }
+    } catch (err: any) {
+      playSound('error');
+      setRevisionFeedback({ type: 'error', text: `Restore error: ${err.message}` });
+    } finally {
+      setRestoringSha(null);
     }
   };
 
@@ -813,7 +896,7 @@ export const SettingsSyncModal: React.FC<SettingsSyncModalProps> = ({
             </p>
 
             {cloudStatus?.gistId && (
-              <div className="pt-1 flex items-center gap-2 text-[11px]">
+              <div className="pt-1 flex flex-wrap items-center gap-3 text-[11px]">
                 <a
                   href={`https://gist.github.com/${cloudStatus.gistId}`}
                   target="_blank"
@@ -823,6 +906,113 @@ export const SettingsSyncModal: React.FC<SettingsSyncModalProps> = ({
                   <ExternalLink className="h-3 w-3" />
                   <span>View Raw Gist Backup on GitHub</span>
                 </a>
+                <button
+                  type="button"
+                  onClick={() => showCloudRevisions ? setShowCloudRevisions(false) : handleLoadCloudRevisions(1)}
+                  className="inline-flex items-center gap-1 text-amber-300 hover:text-amber-200 hover:underline font-mono font-bold cursor-pointer"
+                >
+                  <Clock className="h-3 w-3" />
+                  <span>{showCloudRevisions ? 'Hide Cloud Backup History' : 'Restore Previous Cloud Revision ↺'}</span>
+                </button>
+              </div>
+            )}
+
+            {/* Cloud Time Machine: Restore Previous GitHub Gist Revision */}
+            {showCloudRevisions && (
+              <div className="mt-2 p-3 rounded-lg bg-slate-900 border border-amber-500/30 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-mono font-bold text-amber-300 flex items-center gap-1.5">
+                    <Clock className="h-3.5 w-3.5" />
+                    <span>Cloud Backup History (GitHub Gist Revisions)</span>
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {revisionPage > 1 && (
+                      <button
+                        type="button"
+                        disabled={isLoadingRevisions}
+                        onClick={() => handleLoadCloudRevisions(revisionPage - 1)}
+                        className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-[10px] font-mono text-slate-300 cursor-pointer disabled:opacity-40"
+                      >
+                        Newer
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={isLoadingRevisions}
+                      onClick={() => handleLoadCloudRevisions(revisionPage + 1)}
+                      className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-[10px] font-mono text-slate-300 cursor-pointer disabled:opacity-40"
+                    >
+                      Older
+                    </button>
+                  </div>
+                </div>
+
+                {revisionFeedback && (
+                  <div className={`p-2 rounded text-[11px] font-mono ${
+                    revisionFeedback.type === 'success'
+                      ? 'bg-emerald-950/80 text-emerald-300 border border-emerald-800'
+                      : revisionFeedback.type === 'error'
+                      ? 'bg-rose-950/80 text-rose-300 border border-rose-800'
+                      : 'bg-slate-800 text-slate-200 border border-slate-700'
+                  }`}>
+                    {revisionFeedback.text}
+                  </div>
+                )}
+
+                {isLoadingRevisions ? (
+                  <div className="py-4 flex items-center justify-center gap-2 text-xs font-mono text-slate-400">
+                    <Loader2 className="h-4 w-4 animate-spin text-amber-400" />
+                    <span>Loading Gist revision history...</span>
+                  </div>
+                ) : (
+                  <div className="space-y-1.5 max-h-60 overflow-y-auto pr-1">
+                    {cloudRevisions.map((rev, idx) => (
+                      <div
+                        key={rev.sha}
+                        className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-slate-950/80 border border-slate-800 text-[11px]"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 font-mono">
+                            <span className={`font-bold ${
+                              rev.count !== null && rev.count >= 100
+                                ? 'text-emerald-400'
+                                : 'text-amber-400'
+                            }`}>
+                              {rev.count !== null ? `${rev.count.toLocaleString()} cards` : 'Snapshot'}
+                            </span>
+                            {idx === 0 && revisionPage === 1 && (
+                              <span className="text-[9px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 uppercase">Current</span>
+                            )}
+                            {rev.deltaCount > 0 && (
+                              <span className="text-[9px] text-slate-500">+{rev.deltaCount} edits</span>
+                            )}
+                          </div>
+                          <div className="text-[10px] text-slate-400 font-mono truncate">
+                            {new Date(rev.committed_at).toLocaleString()} • #{rev.sha.slice(0, 7)}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={restoringSha !== null}
+                          onClick={() => handleRestoreCloudRevision(rev)}
+                          className="px-2.5 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 font-mono font-bold text-[10px] shrink-0 cursor-pointer disabled:opacity-40 flex items-center gap-1"
+                        >
+                          {restoringSha === rev.sha ? (
+                            <>
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                              <span>Restoring...</span>
+                            </>
+                          ) : (
+                            <>
+                              <RotateCcw className="h-3 w-3" />
+                              <span>Restore</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 
